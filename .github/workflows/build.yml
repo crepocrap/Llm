@@ -206,7 +206,18 @@ jobs:
 
       - name: Build debug APK
         working-directory: LocalLLMChat
-        run: gradle :app:assembleDebug --stacktrace --no-daemon
+        run: |
+          set +e
+          gradle :app:assembleDebug --no-daemon --console=plain > build.log 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            echo "=================== ERRORS ONLY ==================="
+            grep -E "error:|CMake Error|What went wrong|Execution failed|undefined reference|ninja: build stopped" -A2 build.log | grep -v "^--$" | head -45 > errors.txt
+            cat errors.txt
+            msg=$(sed 's/%/%25/g' errors.txt | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Real build errors::$msg"
+          fi
+          exit $code
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
