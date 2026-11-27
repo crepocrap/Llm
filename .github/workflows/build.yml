@@ -15,6 +15,174 @@ jobs:
       - name: Unzip project
         run: unzip -q LocalLLMChat.zip
 
+      - name: Write fixed JNI file
+        run: |
+          cat > LocalLLMChat/app/src/main/cpp/llama_jni.cpp <<'EOF'
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <android/log.h>
+          #include "llama.h"
+
+          #define LOG_TAG "localllm"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+          static llama_model*       g_model   = nullptr;
+          static const llama_vocab* g_vocab   = nullptr;
+          static llama_context*     g_ctx     = nullptr;
+          static llama_sampler*     g_sampler = nullptr;
+          static volatile bool      g_stop_requested = false;
+
+          extern "C"
+          JNIEXPORT jboolean JNICALL
+          Java_com_example_localllm_LlamaBridge_nativeInit(
+                  JNIEnv* env, jclass, jstring jModelPath, jint nThreads, jint nCtx) {
+
+              const char* modelPath = env->GetStringUTFChars(jModelPath, nullptr);
+
+              llama_backend_init();
+
+              llama_model_params mparams = llama_model_default_params();
+              mparams.n_gpu_layers = 0;
+
+              g_model = llama_model_load_from_file(modelPath, mparams);
+              env->ReleaseStringUTFChars(jModelPath, modelPath);
+
+              if (!g_model) {
+                  LOGE("failed to load model file");
+                  return JNI_FALSE;
+              }
+              g_vocab = llama_model_get_vocab(g_model);
+
+              llama_context_params cparams = llama_context_default_params();
+              cparams.n_ctx = nCtx;
+              cparams.n_threads = nThreads;
+              cparams.n_threads_batch = nThreads;
+
+              g_ctx = llama_init_from_model(g_model, cparams);
+              if (!g_ctx) {
+                  LOGE("failed to create llama context");
+                  llama_model_free(g_model);
+                  g_model = nullptr;
+                  return JNI_FALSE;
+              }
+
+              auto sparams = llama_sampler_chain_default_params();
+              g_sampler = llama_sampler_chain_init(sparams);
+              llama_sampler_chain_add(g_sampler, llama_sampler_init_top_k(40));
+              llama_sampler_chain_add(g_sampler, llama_sampler_init_top_p(0.9f, 1));
+              llama_sampler_chain_add(g_sampler, llama_sampler_init_temp(0.7f));
+              llama_sampler_chain_add(g_sampler, llama_sampler_init_dist(1234));
+
+              LOGI("model loaded, n_ctx=%d, n_threads=%d", (int) nCtx, (int) nThreads);
+              return JNI_TRUE;
+          }
+
+          extern "C"
+          JNIEXPORT jboolean JNICALL
+          Java_com_example_localllm_LlamaBridge_nativeIsLoaded(JNIEnv*, jclass) {
+              return (g_model != nullptr && g_ctx != nullptr) ? JNI_TRUE : JNI_FALSE;
+          }
+
+          extern "C"
+          JNIEXPORT void JNICALL
+          Java_com_example_localllm_LlamaBridge_nativeGenerate(
+                  JNIEnv* env, jclass,
+                  jstring jPrompt, jint maxTokens,
+                  jfloat, jfloat, jint, jfloat,
+                  jobject callback) {
+
+              if (!g_ctx || !g_model || !g_vocab) {
+                  LOGE("generate called but model is not loaded");
+                  return;
+              }
+              g_stop_requested = false;
+
+              const char* promptChars = env->GetStringUTFChars(jPrompt, nullptr);
+              std::string prompt(promptChars);
+              env->ReleaseStringUTFChars(jPrompt, promptChars);
+
+              jclass cbClass = env->GetObjectClass(callback);
+              jmethodID onTokenMethod = env->GetMethodID(cbClass, "onToken", "([B)V");
+
+              // wrap the user text with the model's own chat template (if it has one)
+              std::string formatted = prompt;
+              bool templated = false;
+              const char* tmpl = llama_model_chat_template(g_model, nullptr);
+              if (tmpl) {
+                  llama_chat_message msg = { "user", prompt.c_str() };
+                  std::vector<char> buf(prompt.size() * 2 + 2048);
+                  int32_t n = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
+                  if (n > (int32_t) buf.size()) {
+                      buf.resize(n);
+                      n = llama_chat_apply_template(tmpl, &msg, 1, true, buf.data(), (int32_t) buf.size());
+                  }
+                  if (n > 0) {
+                      formatted.assign(buf.data(), n);
+                      templated = true;
+                  }
+              }
+
+              int32_t nTok = -llama_tokenize(g_vocab, formatted.c_str(), (int32_t) formatted.size(),
+                                             nullptr, 0, true, templated);
+              if (nTok <= 0) {
+                  LOGE("tokenize failed");
+                  return;
+              }
+              std::vector<llama_token> tokens(nTok);
+              if (llama_tokenize(g_vocab, formatted.c_str(), (int32_t) formatted.size(),
+                                 tokens.data(), (int32_t) tokens.size(), true, templated) < 0) {
+                  LOGE("tokenize failed");
+                  return;
+              }
+
+              llama_batch batch = llama_batch_get_one(tokens.data(), (int32_t) tokens.size());
+              if (llama_decode(g_ctx, batch) != 0) {
+                  LOGE("failed to process the prompt");
+                  return;
+              }
+
+              for (int i = 0; i < maxTokens && !g_stop_requested; i++) {
+                  llama_token newToken = llama_sampler_sample(g_sampler, g_ctx, -1);
+                  llama_sampler_accept(g_sampler, newToken);
+
+                  if (llama_vocab_is_eog(g_vocab, newToken)) break;
+
+                  char pbuf[256];
+                  int n = llama_token_to_piece(g_vocab, newToken, pbuf, sizeof(pbuf), 0, true);
+                  if (n > 0) {
+                      jbyteArray arr = env->NewByteArray(n);
+                      env->SetByteArrayRegion(arr, 0, n, reinterpret_cast<jbyte*>(pbuf));
+                      env->CallVoidMethod(callback, onTokenMethod, arr);
+                      env->DeleteLocalRef(arr);
+                  }
+
+                  llama_batch nextBatch = llama_batch_get_one(&newToken, 1);
+                  if (llama_decode(g_ctx, nextBatch) != 0) {
+                      LOGE("failed to generate next token");
+                      break;
+                  }
+              }
+          }
+
+          extern "C"
+          JNIEXPORT void JNICALL
+          Java_com_example_localllm_LlamaBridge_nativeStop(JNIEnv*, jclass) {
+              g_stop_requested = true;
+          }
+
+          extern "C"
+          JNIEXPORT void JNICALL
+          Java_com_example_localllm_LlamaBridge_nativeUnload(JNIEnv*, jclass) {
+              if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
+              if (g_ctx)     { llama_free(g_ctx); g_ctx = nullptr; }
+              if (g_model)   { llama_model_free(g_model); g_model = nullptr; }
+              g_vocab = nullptr;
+              llama_backend_free();
+          }
+          EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
